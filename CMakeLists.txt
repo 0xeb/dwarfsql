@@ -68,7 +68,23 @@ find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND)
     pkg_check_modules(LIBDWARF QUIET IMPORTED_TARGET libdwarf)
     if(LIBDWARF_FOUND)
-        set(LIBDWARF_LIBRARIES PkgConfig::LIBDWARF)
+        # Trust pkg-config only when its include dir really holds libdwarf.h.
+        # Ubuntu 26.04's libdwarf-dev 0.11.1 installs /usr/include/libdwarf/
+        # while its libdwarf.pc names /usr/include/libdwarf-1; linking that
+        # target fails at generate time. The search below finds the headers.
+        set(_dwarfsql_pc_header_ok FALSE)
+        foreach(_dir IN LISTS LIBDWARF_INCLUDE_DIRS)
+            if(EXISTS "${_dir}/libdwarf.h")
+                set(_dwarfsql_pc_header_ok TRUE)
+            endif()
+        endforeach()
+        if(_dwarfsql_pc_header_ok)
+            set(LIBDWARF_LIBRARIES PkgConfig::LIBDWARF)
+        else()
+            message(STATUS "dwarfsql: pkg-config names '${LIBDWARF_INCLUDE_DIRS}' "
+                "for libdwarf but it holds no libdwarf.h; searching instead")
+            set(LIBDWARF_FOUND FALSE)
+        endif()
     endif()
 endif()
 

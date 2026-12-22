@@ -27,6 +27,7 @@
  * - namespaces
  */
 
+#include <cstdint>
 #include <xsql/database.hpp>
 #include "dwarf_session.hpp"
 

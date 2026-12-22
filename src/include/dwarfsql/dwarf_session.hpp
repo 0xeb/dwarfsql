@@ -15,6 +15,7 @@
  * - DIE (Debug Information Entry) traversal
  */
 
+#include <cstdint>
 #include <string>
 #include <memory>
 #include <vector>
