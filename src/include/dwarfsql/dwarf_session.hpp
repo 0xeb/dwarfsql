@@ -43,6 +43,11 @@ struct DieInfo {
     int decl_line = -1;
     bool is_external = false;
     bool is_declaration = false;
+    bool is_inline = false;          // functions: DW_AT_inline present and not DW_INL_not_inlined
+    uint64_t cu_offset = 0;          // offset of the owning compilation unit's DIE
+    int64_t func_offset = -1;        // enclosing DW_TAG_subprogram, -1 when there is none
+    std::string type_name;           // DW_AT_type resolved to a name (functions: return type)
+    std::string location;            // DW_AT_location, as get_location_string renders it
 };
 
 /**
@@ -286,9 +291,6 @@ private:
     bool is_open_ = false;
     std::string path_;
     std::string last_error_;
-
-    // Helper methods
-    void iterate_dies(int tag_filter, std::function<void(const DieInfo&)> callback) const;
 };
 
 } // namespace dwarfsql

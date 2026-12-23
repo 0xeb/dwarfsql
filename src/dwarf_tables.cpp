@@ -70,13 +70,15 @@ void register_tables(xsql::Database& db, DwarfSession& session) {
                 for (const auto& f : funcs) {
                     FunctionRow row;
                     row.id = static_cast<int64_t>(f.offset);
-                    row.cu_id = 0;  // TODO: track CU relationship
+                    row.cu_id = static_cast<int64_t>(f.cu_offset);
                     row.name = f.name;
                     row.linkage_name = f.linkage_name;
                     row.low_pc = static_cast<int64_t>(f.low_pc);
                     row.high_pc = static_cast<int64_t>(f.high_pc);
                     row.is_external = f.is_external;
                     row.is_declaration = f.is_declaration;
+                    row.is_inline = f.is_inline;
+                    row.return_type = f.type_name;
                     row.line = f.decl_line;
                     rows.push_back(row);
                 }
@@ -89,7 +91,11 @@ void register_tables(xsql::Database& db, DwarfSession& session) {
         xsql::CachedTableBuilder<VariableRow>("variables")
             .column_int64("id", [](const VariableRow& r) { return r.id; })
             .column_int64("cu_id", [](const VariableRow& r) { return r.cu_id; })
-            .column_int64("func_id", [](const VariableRow& r) { return r.func_id; })
+            .column("func_id", xsql::ColumnType::Integer,
+                    [](xsql::FunctionContext& ctx, const VariableRow& r) {
+                        if (r.func_id < 0) ctx.result_null();  // global
+                        else ctx.result_int64(r.func_id);
+                    })
             .column_text("name", [](const VariableRow& r) { return r.name; })
             .column_text("type", [](const VariableRow& r) { return r.type; })
             .column_text("location", [](const VariableRow& r) { return r.location; })
@@ -100,7 +106,12 @@ void register_tables(xsql::Database& db, DwarfSession& session) {
                 for (const auto& v : vars) {
                     VariableRow row;
                     row.id = static_cast<int64_t>(v.offset);
+                    row.cu_id = static_cast<int64_t>(v.cu_offset);
+                    row.func_id = v.func_offset;
                     row.name = v.name;
+                    row.type = v.type_name;
+                    row.location = v.location;
+                    row.is_parameter = (v.tag == 0x05);  // DW_TAG_formal_parameter
                     row.line = v.decl_line;
                     rows.push_back(row);
                 }
@@ -121,6 +132,7 @@ void register_tables(xsql::Database& db, DwarfSession& session) {
                 for (const auto& t : types) {
                     TypeRow row;
                     row.id = static_cast<int64_t>(t.offset);
+                    row.cu_id = static_cast<int64_t>(t.cu_offset);
                     row.name = t.name;
                     row.tag = t.tag;
                     row.byte_size = t.byte_size;
@@ -144,6 +156,7 @@ void register_tables(xsql::Database& db, DwarfSession& session) {
                 for (const auto& s : structs) {
                     StructRow row;
                     row.id = static_cast<int64_t>(s.offset);
+                    row.cu_id = static_cast<int64_t>(s.cu_offset);
                     row.name = s.name;
                     row.byte_size = s.byte_size;
                     row.is_declaration = s.is_declaration;
@@ -180,6 +193,7 @@ void register_tables(xsql::Database& db, DwarfSession& session) {
                         row.id = static_cast<int64_t>(m.offset);
                         row.struct_id = static_cast<int64_t>(s.offset);
                         row.name = m.name;
+                        row.type = m.type_name;
                         row.offset = static_cast<int64_t>(m.low_pc);
                         row.bit_offset = m.decl_line;
                         row.bit_size = static_cast<int>(m.byte_size);
@@ -202,6 +216,7 @@ void register_tables(xsql::Database& db, DwarfSession& session) {
                 for (const auto& e : enums) {
                     EnumRow row;
                     row.id = static_cast<int64_t>(e.offset);
+                    row.cu_id = static_cast<int64_t>(e.cu_offset);
                     row.name = e.name;
                     row.byte_size = e.byte_size;
                     rows.push_back(row);

@@ -63,7 +63,7 @@ Members of structures, classes, and unions.
 - `name` (TEXT): Member name
 - `type` (TEXT): Member type name
 - `offset` (INTEGER): Byte offset in struct
-- `bit_offset` (INTEGER): Bit offset (for bitfields)
+- `bit_offset` (INTEGER): Bitfield offset in bits from the start of the struct (`DW_AT_data_bit_offset`, DWARF 4+); DWARF 2/3 producers give `DW_AT_bit_offset`, counted from the high bit of the storage unit
 - `bit_size` (INTEGER): Bit size (for bitfields)
 
 ### enums

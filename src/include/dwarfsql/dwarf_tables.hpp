@@ -45,147 +45,147 @@ void register_tables(xsql::Database& db, DwarfSession& session);
 // ============================================================================
 
 struct CompilationUnitRow {
-    int64_t id;
+    int64_t id = 0;
     std::string name;
     std::string comp_dir;
     std::string producer;
-    int language;
-    int64_t low_pc;
-    int64_t high_pc;
+    int language = 0;
+    int64_t low_pc = 0;
+    int64_t high_pc = 0;
 };
 
 struct FunctionRow {
-    int64_t id;
-    int64_t cu_id;
+    int64_t id = 0;
+    int64_t cu_id = 0;
     std::string name;
     std::string linkage_name;
-    int64_t low_pc;
-    int64_t high_pc;
+    int64_t low_pc = 0;
+    int64_t high_pc = 0;
     std::string return_type;
-    bool is_external;
-    bool is_declaration;
-    bool is_inline;
-    int line;
+    bool is_external = false;
+    bool is_declaration = false;
+    bool is_inline = false;
+    int line = 0;
 };
 
 struct VariableRow {
-    int64_t id;
-    int64_t cu_id;
-    int64_t func_id;  // -1 for global
+    int64_t id = 0;
+    int64_t cu_id = 0;
+    int64_t func_id = -1;  // enclosing function; -1 (read as NULL) for globals
     std::string name;
     std::string type;
     std::string location;
-    bool is_parameter;
-    int line;
+    bool is_parameter = false;
+    int line = 0;
 };
 
 struct TypeRow {
-    int64_t id;
-    int64_t cu_id;
+    int64_t id = 0;
+    int64_t cu_id = 0;
     std::string name;
-    int tag;
-    int64_t byte_size;
+    int tag = 0;
+    int64_t byte_size = 0;
 };
 
 struct StructRow {
-    int64_t id;
-    int64_t cu_id;
+    int64_t id = 0;
+    int64_t cu_id = 0;
     std::string name;
     std::string kind;  // "struct", "class", "union"
-    int64_t byte_size;
-    bool is_declaration;
+    int64_t byte_size = 0;
+    bool is_declaration = false;
 };
 
 struct StructMemberRow {
-    int64_t id;
-    int64_t struct_id;
+    int64_t id = 0;
+    int64_t struct_id = 0;
     std::string name;
     std::string type;
-    int64_t offset;
-    int bit_offset;
-    int bit_size;
+    int64_t offset = 0;
+    int bit_offset = 0;
+    int bit_size = 0;
 };
 
 struct EnumRow {
-    int64_t id;
-    int64_t cu_id;
+    int64_t id = 0;
+    int64_t cu_id = 0;
     std::string name;
-    int64_t byte_size;
+    int64_t byte_size = 0;
 };
 
 struct EnumValueRow {
-    int64_t id;
-    int64_t enum_id;
+    int64_t id = 0;
+    int64_t enum_id = 0;
     std::string name;
-    int64_t value;
+    int64_t value = 0;
 };
 
 struct LineInfoRow {
-    int64_t address;
+    int64_t address = 0;
     std::string file;
-    int line;
-    int column;
-    bool is_stmt;
-    bool basic_block;
-    bool end_sequence;
+    int line = 0;
+    int column = 0;
+    bool is_stmt = false;
+    bool basic_block = false;
+    bool end_sequence = false;
 };
 
 struct ParameterRow {
-    int64_t id;
-    int64_t func_id;
+    int64_t id = 0;
+    int64_t func_id = 0;
     std::string name;
     std::string type;
-    int index;
+    int index = 0;
     std::string location;
 };
 
 struct LocalVariableRow {
-    int64_t id;
-    int64_t func_id;
+    int64_t id = 0;
+    int64_t func_id = 0;
     std::string name;
     std::string type;
     std::string location;
-    int line;
-    int64_t scope_low_pc;
-    int64_t scope_high_pc;
+    int line = 0;
+    int64_t scope_low_pc = 0;
+    int64_t scope_high_pc = 0;
 };
 
 struct BaseClassRow {
-    int64_t derived_id;
+    int64_t derived_id = 0;
     std::string derived_name;
-    int64_t base_id;
+    int64_t base_id = 0;
     std::string base_name;
-    int64_t offset;
-    bool is_virtual;
+    int64_t offset = 0;
+    bool is_virtual = false;
     std::string access;  // "public", "protected", "private"
 };
 
 struct CallRow {
-    int64_t caller_id;
+    int64_t caller_id = 0;
     std::string caller_name;
-    int64_t callee_id;
+    int64_t callee_id = 0;
     std::string callee_name;
-    int64_t call_pc;
-    int call_line;
-    bool is_tail_call;
+    int64_t call_pc = 0;
+    int call_line = 0;
+    bool is_tail_call = false;
 };
 
 struct InlinedCallRow {
-    int64_t id;
-    int64_t abstract_origin;
+    int64_t id = 0;
+    int64_t abstract_origin = 0;
     std::string name;
-    int64_t caller_id;
-    int64_t low_pc;
-    int64_t high_pc;
-    int call_line;
-    int call_column;
+    int64_t caller_id = 0;
+    int64_t low_pc = 0;
+    int64_t high_pc = 0;
+    int call_line = 0;
+    int call_column = 0;
 };
 
 struct NamespaceRow {
-    int64_t id;
+    int64_t id = 0;
     std::string name;
-    int64_t parent_id;
-    bool is_anonymous;
+    int64_t parent_id = 0;
+    bool is_anonymous = false;
 };
 
 } // namespace dwarfsql

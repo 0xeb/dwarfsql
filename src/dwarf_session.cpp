@@ -353,6 +353,89 @@ void traverse_die(Dwarf_Debug dbg, Dwarf_Die die, int depth,
     }
 }
 
+// One DIE on the path from the CU root down to the DIE being visited.
+struct DieAncestor {
+    int tag = 0;
+    uint64_t offset = 0;
+    uint64_t low_pc = 0;   // set for subprograms and lexical blocks
+    uint64_t high_pc = 0;
+};
+
+using DiePath = std::vector<DieAncestor>;
+
+// Traversal that hands the callback the DIE's ancestors (CU root first, parent
+// last). Ownership questions (which function, which scope, which parent tag)
+// are answered from the path, so they cannot leak from one subtree into the
+// next the way a "last subprogram seen" variable does.
+void traverse_die_path(Dwarf_Debug dbg, Dwarf_Die die, int depth, DiePath& path,
+                       const std::function<void(Dwarf_Die, int, const DiePath&)>& callback) {
+    callback(die, depth, path);
+
+    Dwarf_Die child;
+    Dwarf_Error err = nullptr;
+    if (dwarf_child(die, &child, &err) != DW_DLV_OK) return;
+
+    DieAncestor self;
+    self.tag = get_die_tag(die);
+    self.offset = get_die_offset(die);
+    if (self.tag == DW_TAG_subprogram || self.tag == DW_TAG_lexical_block) {
+        self.low_pc = get_die_unsigned(dbg, die, DW_AT_low_pc, 0);
+        self.high_pc = get_high_pc(dbg, die, self.low_pc);
+    }
+    path.push_back(self);
+
+    traverse_die_path(dbg, child, depth + 1, path, callback);
+    Dwarf_Die sibling;
+    while (dwarf_siblingof_b(dbg, child, true, &sibling, &err) == DW_DLV_OK) {
+        dwarf_dealloc_die(child);
+        child = sibling;
+        traverse_die_path(dbg, child, depth + 1, path, callback);
+    }
+    dwarf_dealloc_die(child);
+    path.pop_back();
+}
+
+void traverse_die_path(Dwarf_Debug dbg, Dwarf_Die cu_die,
+                       const std::function<void(Dwarf_Die, int, const DiePath&)>& callback) {
+    DiePath path;
+    traverse_die_path(dbg, cu_die, 0, path, callback);
+}
+
+// Nearest enclosing DW_TAG_subprogram, or nullptr for CU-level and type-member DIEs.
+const DieAncestor* enclosing_function(const DiePath& path) {
+    for (auto it = path.rbegin(); it != path.rend(); ++it) {
+        if (it->tag == DW_TAG_subprogram) return &*it;
+    }
+    return nullptr;
+}
+
+// Innermost subprogram or lexical block with a PC range: the range a local
+// variable lives in. A block without low_pc/high_pc (GCC 15 emits some) says
+// nothing about addresses, so the search continues outward.
+const DieAncestor* innermost_scope(const DiePath& path) {
+    for (auto it = path.rbegin(); it != path.rend(); ++it) {
+        if ((it->tag == DW_TAG_subprogram || it->tag == DW_TAG_lexical_block) &&
+            it->high_pc > it->low_pc) {
+            return &*it;
+        }
+    }
+    return nullptr;
+}
+
+int parent_tag(const DiePath& path) {
+    return path.empty() ? 0 : path.back().tag;
+}
+
+// DW_AT_name of the DIE at a .debug_info offset ("" when absent).
+std::string get_die_name_at(Dwarf_Debug dbg, uint64_t offset) {
+    Dwarf_Die die;
+    Dwarf_Error err = nullptr;
+    if (dwarf_offdie_b(dbg, offset, true, &die, &err) != DW_DLV_OK) return "";
+    std::string name = get_die_string(dbg, die, DW_AT_name);
+    dwarf_dealloc_die(die);
+    return name;
+}
+
 } // anonymous namespace
 
 #endif // DWARFSQL_HAS_LIBDWARF
@@ -570,13 +653,15 @@ std::vector<DieInfo> DwarfSession::get_functions(int64_t cu_filter) const {
             info.decl_line = static_cast<int>(get_die_signed(dbg_, die, DW_AT_decl_line, 0));
             info.is_external = get_die_flag(die, DW_AT_external);
             info.is_declaration = get_die_flag(die, DW_AT_declaration);
+            info.cu_offset = cu_offset;
+            info.type_name = get_type_name(dbg_, die);
 
-            // Check for inline
+            // DW_AT_inline: declared inline, or inlined by the compiler.
             Dwarf_Attribute at;
             if (dwarf_attr(die, DW_AT_inline, &at, &err) == DW_DLV_OK) {
                 Dwarf_Unsigned val;
                 if (dwarf_formudata(at, &val, &err) == DW_DLV_OK) {
-                    info.is_declaration = (val == DW_INL_declared_inlined || val == DW_INL_declared_not_inlined);
+                    info.is_inline = (val != DW_INL_not_inlined);
                 }
                 dwarf_dealloc_attribute(at);
             }
@@ -610,7 +695,6 @@ std::vector<DieInfo> DwarfSession::get_variables(int64_t cu_filter, int64_t func
     Dwarf_Half header_cu_type;
 
     bool is_info = true;
-    uint64_t current_func = 0;
 
     while (dwarf_next_cu_header_d(dbg_, is_info,
                                   &cu_header_length, &version_stamp,
@@ -632,20 +716,19 @@ std::vector<DieInfo> DwarfSession::get_variables(int64_t cu_filter, int64_t func
             continue;
         }
 
-        traverse_die(dbg_, cu_die, 0, [&](Dwarf_Die die, int depth) {
+        traverse_die_path(dbg_, cu_die, [&](Dwarf_Die die, int, const DiePath& path) {
             int tag = get_die_tag(die);
-
-            // Track current function
-            if (tag == DW_TAG_subprogram) {
-                current_func = get_die_offset(die);
-            }
-
             if (tag != DW_TAG_variable && tag != DW_TAG_formal_parameter) return;
 
-            // Filter by function if requested
-            if (func_filter >= 0 && current_func != static_cast<uint64_t>(func_filter)) {
+            // A formal parameter of a function *type* (a function pointer or a
+            // prototype) describes a type, not storage.
+            if (tag == DW_TAG_formal_parameter && parent_tag(path) == DW_TAG_subroutine_type) {
                 return;
             }
+
+            const DieAncestor* func = enclosing_function(path);
+            int64_t func_offset = func ? static_cast<int64_t>(func->offset) : -1;
+            if (func_filter >= 0 && func_offset != func_filter) return;
 
             DieInfo info;
             info.offset = get_die_offset(die);
@@ -653,6 +736,10 @@ std::vector<DieInfo> DwarfSession::get_variables(int64_t cu_filter, int64_t func
             info.name = get_die_string(dbg_, die, DW_AT_name);
             info.decl_line = static_cast<int>(get_die_signed(dbg_, die, DW_AT_decl_line, 0));
             info.is_external = get_die_flag(die, DW_AT_external);
+            info.cu_offset = cu_offset;
+            info.func_offset = func_offset;
+            info.type_name = get_type_name(dbg_, die);
+            info.location = get_location_string(dbg_, die, DW_AT_location);
 
             result.push_back(info);
         });
@@ -724,6 +811,7 @@ std::vector<DieInfo> DwarfSession::get_types(int64_t cu_filter) const {
             info.tag = tag;
             info.name = get_die_string(dbg_, die, DW_AT_name);
             info.byte_size = get_die_signed(dbg_, die, DW_AT_byte_size, -1);
+            info.cu_offset = cu_offset;
 
             result.push_back(info);
         });
@@ -790,6 +878,7 @@ std::vector<DieInfo> DwarfSession::get_structs(int64_t cu_filter) const {
             info.name = get_die_string(dbg_, die, DW_AT_name);
             info.byte_size = get_die_signed(dbg_, die, DW_AT_byte_size, -1);
             info.is_declaration = get_die_flag(die, DW_AT_declaration);
+            info.cu_offset = cu_offset;
 
             result.push_back(info);
         });
@@ -835,9 +924,15 @@ std::vector<DieInfo> DwarfSession::get_struct_members(uint64_t struct_offset) co
                     dwarf_dealloc_attribute(at);
                 }
 
-                // Bit field info
+                // Bit field info. DWARF 4+ gives DW_AT_data_bit_offset (from the
+                // start of the struct); DWARF 2/3 gave DW_AT_bit_offset.
                 info.byte_size = get_die_signed(dbg_, child, DW_AT_bit_size, 0);
-                info.decl_line = static_cast<int>(get_die_signed(dbg_, child, DW_AT_bit_offset, 0));
+                if (has_die_attr(child, DW_AT_data_bit_offset)) {
+                    info.decl_line = static_cast<int>(get_die_signed(dbg_, child, DW_AT_data_bit_offset, 0));
+                } else {
+                    info.decl_line = static_cast<int>(get_die_signed(dbg_, child, DW_AT_bit_offset, 0));
+                }
+                info.type_name = get_type_name(dbg_, child);
 
                 result.push_back(info);
             }
@@ -908,6 +1003,7 @@ std::vector<DieInfo> DwarfSession::get_enums(int64_t cu_filter) const {
             info.tag = tag;
             info.name = get_die_string(dbg_, die, DW_AT_name);
             info.byte_size = get_die_signed(dbg_, die, DW_AT_byte_size, -1);
+            info.cu_offset = cu_offset;
 
             result.push_back(info);
         });
@@ -1102,30 +1198,33 @@ std::vector<ParameterInfo> DwarfSession::get_parameters(int64_t func_filter) con
             continue;
         }
 
-        uint64_t current_func = 0;
+        // Parameters are the direct DW_TAG_formal_parameter children of a
+        // subprogram, numbered in order. Those of function types (subroutine
+        // types) and of inlined instances belong to no function's signature.
+        uint64_t index_owner = 0;
         int param_index = 0;
 
-        traverse_die(dbg_, cu_die, 0, [&](Dwarf_Die die, int depth) {
-            int tag = get_die_tag(die);
+        traverse_die_path(dbg_, cu_die, [&](Dwarf_Die die, int, const DiePath& path) {
+            if (get_die_tag(die) != DW_TAG_formal_parameter) return;
+            if (path.empty() || path.back().tag != DW_TAG_subprogram) return;
 
-            if (tag == DW_TAG_subprogram) {
-                current_func = get_die_offset(die);
+            uint64_t func = path.back().offset;
+            if (func != index_owner) {
+                index_owner = func;
                 param_index = 0;
-                return;
             }
+            int index = param_index++;
 
-            if (tag != DW_TAG_formal_parameter) return;
-
-            if (func_filter >= 0 && current_func != static_cast<uint64_t>(func_filter)) {
+            if (func_filter >= 0 && func != static_cast<uint64_t>(func_filter)) {
                 return;
             }
 
             ParameterInfo info;
             info.offset = get_die_offset(die);
-            info.func_offset = current_func;
+            info.func_offset = func;
             info.name = get_die_string(dbg_, die, DW_AT_name);
             info.type = get_type_name(dbg_, die);
-            info.index = param_index++;
+            info.index = index;
             info.location = get_location_string(dbg_, die, DW_AT_location);
 
             result.push_back(info);
@@ -1171,44 +1270,29 @@ std::vector<LocalVarInfo> DwarfSession::get_local_variables(int64_t func_filter)
             continue;
         }
 
-        uint64_t current_func = 0;
-        uint64_t scope_low = 0;
-        uint64_t scope_high = 0;
+        traverse_die_path(dbg_, cu_die, [&](Dwarf_Die die, int, const DiePath& path) {
+            if (get_die_tag(die) != DW_TAG_variable) return;
 
-        traverse_die(dbg_, cu_die, 0, [&](Dwarf_Die die, int depth) {
-            int tag = get_die_tag(die);
+            // Only variables inside a function: not globals, not static data
+            // members declared in a class.
+            const DieAncestor* func = enclosing_function(path);
+            if (!func) return;
 
-            if (tag == DW_TAG_subprogram) {
-                current_func = get_die_offset(die);
-                scope_low = get_die_unsigned(dbg_, die, DW_AT_low_pc, 0);
-                scope_high = get_high_pc(dbg_, die, scope_low);
+            if (func_filter >= 0 && func->offset != static_cast<uint64_t>(func_filter)) {
                 return;
             }
 
-            if (tag == DW_TAG_lexical_block) {
-                scope_low = get_die_unsigned(dbg_, die, DW_AT_low_pc, 0);
-                scope_high = get_high_pc(dbg_, die, scope_low);
-                return;
-            }
-
-            if (tag != DW_TAG_variable) return;
-
-            // Skip if at CU level (global variable)
-            if (depth <= 1) return;
-
-            if (func_filter >= 0 && current_func != static_cast<uint64_t>(func_filter)) {
-                return;
-            }
+            const DieAncestor* scope = innermost_scope(path);
 
             LocalVarInfo info;
             info.offset = get_die_offset(die);
-            info.func_offset = current_func;
+            info.func_offset = func->offset;
             info.name = get_die_string(dbg_, die, DW_AT_name);
             info.type = get_type_name(dbg_, die);
             info.location = get_location_string(dbg_, die, DW_AT_location);
             info.decl_line = static_cast<int>(get_die_signed(dbg_, die, DW_AT_decl_line, 0));
-            info.scope_low_pc = scope_low;
-            info.scope_high_pc = scope_high;
+            info.scope_low_pc = scope ? scope->low_pc : 0;
+            info.scope_high_pc = scope ? scope->high_pc : 0;
 
             result.push_back(info);
         });
@@ -1253,23 +1337,14 @@ std::vector<BaseClassInfo> DwarfSession::get_base_classes() const {
             continue;
         }
 
-        uint64_t current_class = 0;
-        std::string current_class_name;
-
-        traverse_die(dbg_, cu_die, 0, [&](Dwarf_Die die, int depth) {
-            int tag = get_die_tag(die);
-
-            if (tag == DW_TAG_structure_type || tag == DW_TAG_class_type) {
-                current_class = get_die_offset(die);
-                current_class_name = get_die_string(dbg_, die, DW_AT_name);
-                return;
-            }
-
-            if (tag != DW_TAG_inheritance) return;
+        traverse_die_path(dbg_, cu_die, [&](Dwarf_Die die, int, const DiePath& path) {
+            if (get_die_tag(die) != DW_TAG_inheritance) return;
+            // DW_TAG_inheritance is a direct child of the derived class.
+            if (path.empty()) return;
 
             BaseClassInfo info;
-            info.derived_offset = current_class;
-            info.derived_name = current_class_name;
+            info.derived_offset = path.back().offset;
+            info.derived_name = get_die_name_at(dbg_, path.back().offset);
             info.base_offset = get_die_ref(dbg_, die, DW_AT_type);
 
             // Get base class name by following the type reference
@@ -1326,24 +1401,17 @@ std::vector<CallInfo> DwarfSession::get_calls() const {
             continue;
         }
 
-        uint64_t current_func = 0;
-        std::string current_func_name;
-
-        traverse_die(dbg_, cu_die, 0, [&](Dwarf_Die die, int depth) {
+        traverse_die_path(dbg_, cu_die, [&](Dwarf_Die die, int, const DiePath& path) {
             int tag = get_die_tag(die);
-
-            if (tag == DW_TAG_subprogram) {
-                current_func = get_die_offset(die);
-                current_func_name = get_die_string(dbg_, die, DW_AT_name);
-                return;
-            }
 
             // DWARF 5 call site
             if (tag != DW_TAG_call_site && tag != DW_TAG_GNU_call_site) return;
 
             CallInfo info;
-            info.caller_offset = current_func;
-            info.caller_name = current_func_name;
+            if (const DieAncestor* caller = enclosing_function(path)) {
+                info.caller_offset = caller->offset;
+                info.caller_name = get_die_name_at(dbg_, caller->offset);
+            }
 
             // Get callee through DW_AT_call_origin
             uint64_t callee_off = get_die_ref(dbg_, die, DW_AT_call_origin);
@@ -1410,22 +1478,15 @@ std::vector<InlinedCallInfo> DwarfSession::get_inlined_calls() const {
             continue;
         }
 
-        uint64_t current_func = 0;
-
-        traverse_die(dbg_, cu_die, 0, [&](Dwarf_Die die, int depth) {
-            int tag = get_die_tag(die);
-
-            if (tag == DW_TAG_subprogram) {
-                current_func = get_die_offset(die);
-                return;
-            }
-
-            if (tag != DW_TAG_inlined_subroutine) return;
+        traverse_die_path(dbg_, cu_die, [&](Dwarf_Die die, int, const DiePath& path) {
+            if (get_die_tag(die) != DW_TAG_inlined_subroutine) return;
 
             InlinedCallInfo info;
             info.offset = get_die_offset(die);
             info.abstract_origin = get_die_ref(dbg_, die, DW_AT_abstract_origin);
-            info.caller_offset = current_func;
+            if (const DieAncestor* caller = enclosing_function(path)) {
+                info.caller_offset = caller->offset;
+            }
 
             // Get name from abstract origin
             if (info.abstract_origin != 0) {
@@ -1484,21 +1545,22 @@ std::vector<NamespaceInfo> DwarfSession::get_namespaces() const {
             continue;
         }
 
-        uint64_t parent_ns = 0;
+        traverse_die_path(dbg_, cu_die, [&](Dwarf_Die die, int, const DiePath& path) {
+            if (get_die_tag(die) != DW_TAG_namespace) return;
 
-        traverse_die(dbg_, cu_die, 0, [&](Dwarf_Die die, int depth) {
-            int tag = get_die_tag(die);
-
-            if (tag == DW_TAG_namespace) {
-                NamespaceInfo info;
-                info.offset = get_die_offset(die);
-                info.name = get_die_string(dbg_, die, DW_AT_name);
-                info.parent_offset = parent_ns;
-                info.is_anonymous = info.name.empty();
-
-                result.push_back(info);
-                parent_ns = info.offset;
+            NamespaceInfo info;
+            info.offset = get_die_offset(die);
+            info.name = get_die_string(dbg_, die, DW_AT_name);
+            info.parent_offset = 0;  // top level
+            for (auto it = path.rbegin(); it != path.rend(); ++it) {
+                if (it->tag == DW_TAG_namespace) {
+                    info.parent_offset = it->offset;
+                    break;
+                }
             }
+            info.is_anonymous = info.name.empty();
+
+            result.push_back(info);
         });
 
         dwarf_dealloc_die(cu_die);
@@ -1506,10 +1568,6 @@ std::vector<NamespaceInfo> DwarfSession::get_namespaces() const {
 #endif
 
     return result;
-}
-
-void DwarfSession::iterate_dies(int tag_filter, std::function<void(const DieInfo&)> callback) const {
-    // Implementation moved to individual getters for better control
 }
 
 } // namespace dwarfsql
